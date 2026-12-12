@@ -14,9 +14,74 @@ function addFiles(list){for(const f of list){if(f.type==='application/pdf'||f.na
 $('fileInput').addEventListener('change',e=>{addFiles(e.target.files);e.target.value=''});
 const dz=$('dropzone');['dragenter','dragover'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add('drag')}));['dragleave','drop'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove('drag')}));dz.addEventListener('drop',e=>addFiles(e.dataTransfer.files));
 $('langBtn').onclick=()=>{lang=lang==='ar'?'en':'ar';document.documentElement.lang=lang;document.documentElement.dir=lang==='ar'?'rtl':'ltr';$('langBtn').textContent=lang==='ar'?'English':'العربية';document.querySelectorAll('[data-i18n]').forEach(el=>{let k=el.dataset.i18n;el.innerHTML=t(k)});renderFiles()};
-function candidates(level){if(level==='high')return [{d:150,q:.88},{d:130,q:.85},{d:110,q:.82},{d:96,q:.78},{d:80,q:.75}];if(level==='strong')return [{d:110,q:.65},{d:90,q:.58},{d:72,q:.5},{d:60,q:.42},{d:45,q:.35},{d:36,q:.3,gray:true}];return [{d:150,q:.78},{d:130,q:.72},{d:110,q:.68},{d:96,q:.62},{d:80,q:.55},{d:60,q:.45},{d:45,q:.38,gray:true}]}
-async function buildAt(pdf,opts){const {jsPDF}=window.jspdf;let out=null;for(let i=1;i<=pdf.numPages;i++){const page=await pdf.getPage(i);const canvas=document.createElement('canvas');try{const unit=page.getViewport({scale:1});const vp=page.getViewport({scale:opts.d/72});canvas.width=Math.max(1,Math.floor(vp.width));canvas.height=Math.max(1,Math.floor(vp.height));const ctx=canvas.getContext('2d',{alpha:false});if(!ctx)throw new Error('Canvas is unavailable');await page.render({canvasContext:ctx,viewport:vp,background:'rgb(255,255,255)'}).promise;if(opts.gray){const im=ctx.getImageData(0,0,canvas.width,canvas.height);for(let p=0;p<im.data.length;p+=4){const y=.299*im.data[p]+.587*im.data[p+1]+.114*im.data[p+2];im.data[p]=im.data[p+1]=im.data[p+2]=y}ctx.putImageData(im,0,0)}const img=canvas.toDataURL('image/jpeg',opts.q);const w=unit.width,h=unit.height;if(!out)out=new jsPDF({unit:'pt',format:[w,h],compress:true});else out.addPage([w,h]);out.addImage(img,'JPEG',0,0,w,h,undefined,'FAST')}finally{canvas.width=0;canvas.height=0;page.cleanup?.()}}return out.output('blob')}
-async function compressOne(file,target,level,index,total){$('status').textContent=`${t('processing')} ${index}/${total}: ${file.name}`;const bytes=await file.arrayBuffer();let pdf;try{pdf=await pdfjsLib.getDocument({data:bytes}).promise}catch(e){throw new Error(t('invalid'))}try{const pageCount=pdf.numPages;let best=null,bestSize=Infinity,success=null;for(const opt of candidates(level)){const blob=await buildAt(pdf,opt);if(blob.size<bestSize){best=blob;bestSize=blob.size}if(blob.size<=target*1024){success=blob;break}}const final=success||best;if(!final)throw new Error(t('invalid'));return {blob:final,success:!!success,pages:pageCount,original:file.size,name:file.name.replace(/\.pdf$/i,'')+'_compressed.pdf'}}finally{await pdf.destroy()}}
+function compressionProfile(level){
+ // Preserve the three existing UI choices while using the original Python
+ // compressor's DPI -> JPEG quality -> grayscale fallback strategy.
+ if(level==='high')return {dpiMax:300,qualityMax:85,grayscale:true};
+ if(level==='strong')return {dpiMax:150,qualityMax:65,grayscale:true};
+ return {dpiMax:220,qualityMax:78,grayscale:true};
+}
+async function buildAt(pdf,opts){
+ const {jsPDF}=window.jspdf;let out=null;
+ for(let i=1;i<=pdf.numPages;i++){
+  const page=await pdf.getPage(i),canvas=document.createElement('canvas');
+  try{
+   const unit=page.getViewport({scale:1}),vp=page.getViewport({scale:opts.d/72});
+   canvas.width=Math.max(1,Math.floor(vp.width));canvas.height=Math.max(1,Math.floor(vp.height));
+   const ctx=canvas.getContext('2d',{alpha:false});if(!ctx)throw new Error('Canvas is unavailable');
+   await page.render({canvasContext:ctx,viewport:vp,background:'rgb(255,255,255)'}).promise;
+   if(opts.gray){
+    const im=ctx.getImageData(0,0,canvas.width,canvas.height);
+    for(let p=0;p<im.data.length;p+=4){const y=.299*im.data[p]+.587*im.data[p+1]+.114*im.data[p+2];im.data[p]=im.data[p+1]=im.data[p+2]=y}
+    ctx.putImageData(im,0,0);
+   }
+   const img=canvas.toDataURL('image/jpeg',opts.q),w=unit.width,h=unit.height;
+   if(!out)out=new jsPDF({unit:'pt',format:[w,h],compress:true});
+   else out.addPage([w,h]);
+   out.addImage(img,'JPEG',0,0,w,h,undefined,'FAST');
+  }finally{canvas.width=0;canvas.height=0;page.cleanup?.()}
+ }
+ return out.output('blob');
+}
+async function compressOne(file,target,level,index,total){
+ $('status').textContent=`${t('processing')} ${index}/${total}: ${file.name}`;
+ const bytes=await file.arrayBuffer();let pdf;
+ try{pdf=await pdfjsLib.getDocument({data:bytes}).promise}catch(e){throw new Error(t('invalid'))}
+ try{
+  const pageCount=pdf.numPages,profile=compressionProfile(level),dpiMin=10,qMin=1,maxIterations=10;
+  let best=null,bestSize=Infinity,success=null,trial=0;
+  async function attempt(dpi,quality,gray){
+   const blob=await buildAt(pdf,{d:dpi,q:quality/100,gray});
+   trial++;if(blob.size<bestSize){best=blob;bestSize=blob.size}
+   if(blob.size<=target*1024)success=blob;
+   return blob.size;
+  }
+  async function search(low,high,quality,gray,kind){
+   let lo=low,hi=high,found=null,foundValue=null,iterations=0;
+   while(lo<=hi&&iterations<maxIterations){
+    iterations++;const mid=Math.floor((lo+hi)/2);
+    const size=await attempt(kind==='dpi'?mid:dpiMin,kind==='quality'?mid:quality,gray);
+    $('status').textContent=`${t('processing')} ${index}/${total}: ${file.name} • ${trial} ${lang==='ar'?'محاولات':'trials'}`;
+    if(size<=target*1024){found=success;foundValue=mid;lo=mid+1}
+    else hi=mid-1;
+   }
+   return {blob:found,value:foundValue};
+  }
+  // Stage 1: maximize resolution while retaining the profile's best JPEG quality.
+  await search(dpiMin,profile.dpiMax,profile.qualityMax,false,'dpi');
+  if(success)return {blob:success,success:true,pages:pageCount,original:file.size,name:file.name.replace(/\.pdf$/i,'')+'_compressed.pdf'};
+  // Stage 2: reduce JPEG quality at the minimum resolution.
+  await search(qMin,profile.qualityMax,null,false,'quality');
+  if(success)return {blob:success,success:true,pages:pageCount,original:file.size,name:file.name.replace(/\.pdf$/i,'')+'_compressed.pdf'};
+  // Stage 3: grayscale is the final fallback, as in the original Python tool.
+  if(profile.grayscale){
+   await search(qMin,profile.qualityMax,null,true,'quality');
+   if(success)return {blob:success,success:true,pages:pageCount,original:file.size,name:file.name.replace(/\.pdf$/i,'')+'_compressed.pdf'};
+  }
+  if(!best)throw new Error(t('invalid'));
+  return {blob:best,success:false,pages:pageCount,original:file.size,name:file.name.replace(/\.pdf$/i,'')+'_compressed.pdf'};
+ }finally{await pdf.destroy()}
+}
 $('compressBtn').onclick=async()=>{if(!files.length){$('status').textContent=t('none');return}const target=Number($('target').value);if(!Number.isFinite(target)||target<=0){$('status').textContent=t('badTarget');return}$('compressBtn').disabled=true;$('results').innerHTML='';$('status').textContent=t('working');const level=$('quality').value;for(let i=0;i<files.length;i++){const f=files[i];try{const r=await compressOne(f,target,level,i+1,files.length);const url=URL.createObjectURL(r.blob);const saved=Math.max(0,(1-r.blob.size/f.size)*100);const row=document.createElement('div');row.className='result-item';const info=document.createElement('div');info.className='result-info';const title=document.createElement('b');title.textContent=r.name;const detail=document.createElement('small');detail.textContent=`${t('original')}: ${fmt(r.original)} → ${t('compressed')}: ${fmt(r.blob.size)} (${t('saved')}: ${saved.toFixed(1)}%) • ${r.pages} ${t('pages')} • ${r.success?t('success'):t('over')}`;info.append(title,detail);const a=document.createElement('a');a.className='download';a.href=url;a.download=r.name;a.textContent=t('download');row.append(info,a);$('results').append(row)}catch(err){const row=document.createElement('div');row.className='result-item';row.textContent=t('failed')+err.message;$('results').append(row)}}$('status').textContent=t('done');$('compressBtn').disabled=!files.length};
 
 // Release generated download URLs when the page is closed or refreshed.
